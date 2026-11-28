@@ -1,0 +1,194 @@
+# Builds the real Android APK in the cloud (no PC needed) and publishes the
+# download page + APK to GitHub Pages.
+#
+# Repository layout this workflow expects:
+#   <repo root>/DonerciSimulator-Unity-project.zip   <- the uploaded project ZIP
+#   <repo root>/.github/workflows/android.yml        <- this file
+#
+# The first build step unpacks that ZIP. The archive's own top-level folder is
+# "DonerciSimulator-Unity/", which holds Assets/, Packages/, ProjectSettings/,
+# site/ and Docs/. If the ZIP is packed differently, the step locates the folder
+# that actually contains Assets/ + ProjectSettings/ and moves it to
+# "DonerciSimulator-Unity/", so every later path stays identical either way.
+# If the project is already extracted in the repository, extraction is skipped.
+#
+# One-time setup (see Docs/PUBLISH.md):
+#   * Settings > Pages > Build and deployment > Source: GitHub Actions
+#   * Settings > Secrets and variables > Actions:
+#       UNITY_LICENSE  (contents of Unity_lic.ulf)
+#       UNITY_EMAIL, UNITY_PASSWORD
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "DonerciSimulator-Unity-project.zip"
+      - "DonerciSimulator-Unity/**"
+      - "Assets/**"
+      - "Packages/**"
+      - "ProjectSettings/**"
+      - "site/**"
+      - ".github/workflows/android.yml"
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROJECT_DIR: DonerciSimulator-Unity
+  PROJECT_ZIP: DonerciSimulator-Unity-project.zip
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Unpack the Unity project from the uploaded ZIP
+        run: |
+          set -euo pipefail
+          PROJECT="$PROJECT_DIR"
+
+          # Already extracted in the repository? Then there is nothing to unpack.
+          if [ -f "$PROJECT/ProjectSettings/ProjectVersion.txt" ] && [ -d "$PROJECT/Assets" ]; then
+            echo "Project already present at $PROJECT, skipping extraction."
+            cat "$PROJECT/ProjectSettings/ProjectVersion.txt"
+            exit 0
+          fi
+
+          if [ ! -f "$PROJECT_ZIP" ]; then
+            echo "::error::$PROJECT_ZIP not found in the repository root."
+            echo "Upload the project ZIP to the root of the repository (or extract it there)."
+            exit 1
+          fi
+
+          echo "Archive: $PROJECT_ZIP"
+          ls -l "$PROJECT_ZIP"
+          unzip -tq "$PROJECT_ZIP"
+
+          # Unpack into a scratch folder first so nothing is half-applied if the
+          # archive is damaged.
+          rm -rf .unpack
+          mkdir -p .unpack
+          unzip -q "$PROJECT_ZIP" -d .unpack
+
+          # Find the folder that really is the Unity project (has Assets/ +
+          # ProjectSettings/), falling back to the archive's own top folder.
+          ROOT=""
+          if [ -f ".unpack/ProjectSettings/ProjectVersion.txt" ]; then
+            ROOT=".unpack"
+          else
+            ROOT=$(find .unpack -maxdepth 3 -type f -name ProjectVersion.txt -path '*/ProjectSettings/*' \
+                   -printf '%h\n' | sed 's|/ProjectSettings$||' | head -n 1)
+          fi
+          if [ -z "$ROOT" ]; then
+            echo "::error::No Unity project (Assets/ + ProjectSettings/) found inside $PROJECT_ZIP"
+            find .unpack -maxdepth 2 -type d | sort
+            exit 1
+          fi
+          echo "Detected project root inside the archive: $ROOT"
+
+          # Normalise the layout to $PROJECT_DIR so every later path is stable.
+          rm -rf "$PROJECT"
+          if [ "$ROOT" = ".unpack" ]; then
+            mv .unpack "$PROJECT"
+          else
+            mv "$ROOT" "$PROJECT"
+            rm -rf .unpack
+          fi
+
+          # Keep the archive out of the build inputs and out of Pages output.
+          rm -f "$PROJECT/$PROJECT_ZIP"
+
+          test -d "$PROJECT/Assets"
+          test -f "$PROJECT/ProjectSettings/ProjectVersion.txt"
+          test -f "$PROJECT/Packages/manifest.json"
+          test -f "$PROJECT/site/public/index.html"
+          echo "Unity version: $(cat "$PROJECT/ProjectSettings/ProjectVersion.txt")"
+          echo "C# scripts: $(find "$PROJECT/Assets" -name '*.cs' | wc -l)"
+          ls -l "$PROJECT"
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PROJECT_DIR }}/Library
+          key: unity-${{ hashFiles('DonerciSimulator-Unity/Packages/manifest.json', 'DonerciSimulator-Unity/ProjectSettings/ProjectVersion.txt') }}
+          restore-keys: unity-
+
+      - name: Build Android APK (ARM64)
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: ${{ env.PROJECT_DIR }}
+          targetPlatform: Android
+          androidTargetArchitectures: ARM64
+          androidExportType: androidPackage
+          buildName: DonerciSimulator
+          buildsPath: ${{ env.PROJECT_DIR }}/build
+          allowDirtyBuild: true
+
+      - name: Verify the APK really exists
+        id: verify
+        run: |
+          set -euo pipefail
+          PROJECT="$PROJECT_DIR"
+          # buildsPath is resolved from the repository root; search there first and
+          # fall back to a workspace-wide search so a layout change cannot lose it.
+          APK=$(find "$PROJECT/build" -type f -name '*.apk' -size +1M 2>/dev/null | head -n 1 || true)
+          if [ -z "$APK" ]; then
+            APK=$(find . -type f -name '*.apk' -size +1M -not -path './Library/*' | head -n 1 || true)
+          fi
+          if [ -z "$APK" ]; then
+            echo "::error::No APK was produced by the build."
+            find . -maxdepth 3 -type d -name build -exec ls -l {} +
+            exit 1
+          fi
+          ls -l "$APK"
+          sha256sum "$APK"
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/' || { echo "::error::APK is not ARM64"; exit 1; }
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "size=$(wc -c < "$APK")" >> "$GITHUB_OUTPUT"
+
+      - name: Stage the download page with the APK
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROJECT_DIR/site/public"
+          cp "${{ steps.verify.outputs.apk }}" "$PROJECT_DIR/site/public/DonerciSimulator.apk"
+          ls -l "$PROJECT_DIR/site/public"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DonerciSimulator-apk
+          path: ${{ env.PROJECT_DIR }}/site/public/DonerciSimulator.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ env.PROJECT_DIR }}/site/public
+
+  deploy:
+    name: Publish site
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
